@@ -10,10 +10,9 @@ from fastapi.responses import StreamingResponse, RedirectResponse
 import httpx
 import yt_dlp
 
-# Render Environment Variables mein API_KEY set kar sakte hain, warna default chalega
 API_KEY = os.getenv("API_KEY", "ASHISH_SUPER_FAST_2026")
 
-# Memory-safe LRU Cache (Max 500 songs, 2 Hours TTL) - Render 512MB RAM ke liye safe
+# Memory-safe LRU Cache (Max 500 items, 2 Hours TTL)
 CACHE = OrderedDict()
 MAX_CACHE_SIZE = 500
 CACHE_TTL = 7200
@@ -27,14 +26,13 @@ async def lifespan(app: FastAPI):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
-    http_client = httpx.AsyncClient(timeout=8.0, headers=headers, follow_redirects=True)
+    http_client = httpx.AsyncClient(timeout=5.0, headers=headers, follow_redirects=True)
     yield
     await http_client.aclose()
 
 
-app = FastAPI(title="Super-Fast Hybrid Music API", lifespan=lifespan)
+app = FastAPI(title="Ashish Ultra-Fast Audio & Video API", lifespan=lifespan)
 
-# Web apps aur mini apps se direct call karne ke liye CORS enabled
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -56,50 +54,53 @@ def set_cache(key: str, value: dict):
         CACHE.popitem(last=False)
 
 
-async def search_jiosaavn(query: str):
-    """Primary Engine: Fast 320kbps HD audio (Zero Cookie)"""
-    search_url = (
-        f"https://www.jiosaavn.com/api.php?__call=search.getResults"
-        f"&p=1&q={urllib.parse.quote(query)}&_format=json&_marker=0&ctx=web6dot0"
-    )
+async def fetch_jiosaavn(query: str):
+    """Super-fast 320kbps HD Audio from JioSaavn Global Mirror"""
     try:
-        resp = await http_client.get(search_url)
-        results = resp.json().get("results", [])
+        url = f"https://saavn.dev/api/search/songs?query={urllib.parse.quote(query)}&limit=1"
+        resp = await http_client.get(url)
+        if resp.status_code != 200:
+            return None
+
+        results = resp.json().get("data", {}).get("results", [])
         if not results:
             return None
 
         song = results[0]
-        encrypted_url = song.get("more_info", {}).get("encrypted_media_url")
-        if not encrypted_url:
+        download_urls = song.get("downloadUrl", [])
+        audio_link = download_urls[-1].get("url") if download_urls else None
+        if not audio_link:
             return None
 
-        auth_url = (
-            f"https://www.jiosaavn.com/api.php?__call=song.generateAuthToken"
-            f"&url={urllib.parse.quote(encrypted_url)}&bitrate=320&api_version=4"
-            f"&_format=json&ctx=web6dot0&_marker=0"
-        )
-        auth_resp = await http_client.get(auth_url)
-        stream_link = auth_resp.json().get("auth_url")
-        if not stream_link:
-            return None
+        images = song.get("image", [])
+        thumb = images[-1].get("url") if images else ""
+        artists = song.get("artists", {}).get("primary", [])
+        artist_name = artists[0].get("name") if artists else "JioSaavn"
 
         return {
             "source": "jiosaavn",
             "id": song.get("id"),
-            "title": song.get("title"),
-            "duration": int(song.get("more_info", {}).get("duration", 0)),
-            "thumbnail": song.get("image", "").replace("150x150", "500x500"),
-            "artist": song.get("more_info", {}).get("music", "JioSaavn"),
-            "stream_url": stream_link,
+            "title": song.get("name"),
+            "duration": int(song.get("duration") or 0),
+            "thumbnail": thumb,
+            "artist": artist_name,
+            "audio_url": audio_link,
+            "stream_url": audio_link,
+            "video_url": None,
         }
     except Exception:
         return None
 
 
-def _extract_ytdlp(search_target: str):
-    """Runs yt-dlp in background threadpool without blocking server"""
+def _extract_ytdlp(search_target: str, want_video: bool = False):
+    """Extracts direct progressive HTTP audio or video (720p/360p mp4)"""
+    if want_video:
+        fmt = "best[ext=mp4][height<=720][protocol^=http]/best[ext=mp4][protocol^=http]/best[protocol^=http]"
+    else:
+        fmt = "bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=mp3][protocol^=http]/bestaudio[protocol^=http]/bestaudio"
+
     ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "format": fmt,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -120,6 +121,7 @@ def _extract_ytdlp(search_target: str):
         if not track:
             return None
 
+        media_url = track.get("url")
         return {
             "source": "soundcloud" if search_target.startswith("scsearch") else "youtube",
             "id": track.get("id"),
@@ -127,27 +129,33 @@ def _extract_ytdlp(search_target: str):
             "duration": track.get("duration") or 0,
             "thumbnail": track.get("thumbnail"),
             "artist": track.get("uploader") or "Unknown",
-            "stream_url": track.get("url"),
+            "audio_url": media_url if not want_video else None,
+            "stream_url": media_url,
+            "video_url": media_url if want_video else None,
         }
 
 
-async def search_fallback(query: str, force_yt: bool = False):
-    """Backup Engine: SoundCloud (Zero Block) + YouTube"""
+async def fetch_yt_or_sc(query: str, want_video: bool = False):
     loop = asyncio.get_running_loop()
 
-    if query.startswith("http") or force_yt:
+    # Video chahiye ya direct YouTube URL hai to seedha YouTube search karein
+    if want_video or query.startswith("http"):
         target = query if query.startswith("http") else f"ytsearch1:{query}"
-        return await loop.run_in_executor(None, _extract_ytdlp, target)
+        try:
+            return await loop.run_in_executor(None, _extract_ytdlp, target, want_video)
+        except Exception:
+            return None
 
+    # Audio ke liye pehle SoundCloud (fast & zero block), phir YouTube
     try:
-        sc_res = await loop.run_in_executor(None, _extract_ytdlp, f"scsearch1:{query}")
-        if sc_res and sc_res.get("stream_url"):
-            return sc_res
+        sc = await loop.run_in_executor(None, _extract_ytdlp, f"scsearch1:{query}", False)
+        if sc and sc.get("stream_url"):
+            return sc
     except Exception:
         pass
 
     try:
-        return await loop.run_in_executor(None, _extract_ytdlp, f"ytsearch1:{query}")
+        return await loop.run_in_executor(None, _extract_ytdlp, f"ytsearch1:{query}", False)
     except Exception:
         return None
 
@@ -155,19 +163,19 @@ async def search_fallback(query: str, force_yt: bool = False):
 @app.get("/")
 @app.head("/")
 def health_check():
-    """Supports both GET and HEAD for UptimeRobot & Render checks"""
-    return {"status": "online", "engine": "Super-Fast Hybrid Music API"}
+    return {"status": "online", "engine": "Ultra-Fast Audio & Video Music API"}
 
 
 @app.get("/search")
-async def search_song(
-    query: str = Query(..., description="Song name or URL"),
+async def search_media(
+    query: str = Query(..., description="Song/Video name or URL"),
     key: str = Query(..., description="API Key"),
-    source: str = Query("auto", description="auto | saavn | youtube"),
+    type: str = Query("audio", description="audio | video"),
 ):
     verify_key(key)
     clean_query = query.strip()
-    cache_key = f"{source}:{clean_query.lower()}"
+    want_video = type.lower() == "video"
+    cache_key = f"{type.lower()}:{clean_query.lower()}"
 
     if cache_key in CACHE:
         cached_data, ts = CACHE[cache_key]
@@ -175,30 +183,39 @@ async def search_song(
             return {"cached": True, **cached_data}
 
     result = None
-    if not clean_query.startswith("http") and source in ("auto", "saavn"):
-        result = await search_jiosaavn(clean_query)
 
-    if not result and source in ("auto", "youtube"):
-        result = await search_fallback(clean_query, force_yt=(source == "youtube"))
+    # Agar Video chahiye to seedha YouTube se MP4 video nikalein
+    if want_video:
+        result = await fetch_yt_or_sc(clean_query, want_video=True)
+    else:
+        # Audio ke liye pehle JioSaavn (320kbps), nahi mila to SC/YT
+        if not clean_query.startswith("http"):
+            result = await fetch_jiosaavn(clean_query)
+        if not result:
+            result = await fetch_yt_or_sc(clean_query, want_video=False)
 
     if not result or not result.get("stream_url"):
-        raise HTTPException(status_code=404, detail="Song not found")
+        raise HTTPException(status_code=404, detail=f"{type.capitalize()} not found")
 
     set_cache(cache_key, result)
     return {"cached": False, **result}
 
 
 @app.get("/stream")
-async def stream_audio(
-    query: str = Query(..., description="Song name or URL"),
+async def stream_media(
+    query: str = Query(..., description="Song/Video name or URL"),
     key: str = Query(..., description="API Key"),
+    type: str = Query("audio", description="audio | video"),
 ):
-    """Direct Audio Stream for Telegram VC (PyTgCalls)"""
-    song = await search_song(query=query, key=key, source="auto")
-    stream_url = song["stream_url"]
+    """Direct playable Audio or Video stream for Telegram VC & Web Players"""
+    media = await search_media(query=query, key=key, type=type)
+    stream_url = media["stream_url"]
 
-    if song["source"] == "jiosaavn":
+    # Direct redirect for fast CDN links (JioSaavn & progressive MP3/M4A)
+    if media["source"] in ("jiosaavn", "soundcloud") and ".m3u8" not in stream_url:
         return RedirectResponse(url=stream_url)
+
+    mime = "video/mp4" if type.lower() == "video" else "audio/mp4"
 
     async def chunk_generator():
         async with httpx.AsyncClient(timeout=None, follow_redirects=True) as stream_client:
@@ -206,4 +223,4 @@ async def stream_audio(
                 async for chunk in r.aiter_bytes(chunk_size=65536):
                     yield chunk
 
-    return StreamingResponse(chunk_generator(), media_type="audio/mp4")
+    return StreamingResponse(chunk_generator(), media_type=mime)
